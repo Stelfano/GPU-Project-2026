@@ -449,7 +449,6 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
-    */
 
     printf("------------------Float 32 -- SharedMem+RegisterBlock 1D-----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
@@ -458,8 +457,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<float> A, B;
-        generate_matrix<float>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<float>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -492,8 +491,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -526,8 +525,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__nv_bfloat16> A, B;
-        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -552,7 +551,8 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
-    /*
+    */
+
     printf("------------------Float 32 -- SharedMem+RegisterBlock 2D -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
            "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
@@ -655,6 +655,7 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
+    /*
 
     printf("------------------FLOAT 32 -- Warptile kernel -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",

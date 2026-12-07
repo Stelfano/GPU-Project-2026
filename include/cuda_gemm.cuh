@@ -426,19 +426,116 @@ __global__ void gemm_tiled_kernel_2D(const T* __restrict__ A, const T* __restric
 
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
-        for(int j = 0; j < TN; j++)
-            if (Fusion)
+        for(int j = 0; j < TN; j++){
+            if (Fusion){
                 C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = max((Acc)0, (Acc)thread_results[i * TN + j]);
-            else
-                C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = thread_results[i * TN + j]; 
+            }else{
+                C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = (Acc)thread_results[i * TN + j];
+            }
+        }    
     }
 }
 
+template <typename T, typename Acc, int BM, int BN, int BK, int TM, int TN>
+__global__ void gemm_tiled_kernel_2D_optimized(const T* __restrict__ A, const T* __restrict__ B, Acc* __restrict__ C, int M, int N, int K, int Bsize, bool Fusion) {
+    const int block_row = blockIdx.y * BM;
+    const int block_col = blockIdx.x * BN;
+    const int batch     = blockIdx.z;
 
+    constexpr int PAD_A     = (sizeof(T) == 2) ? 2 : 1;
+    constexpr int PAD_B     = (sizeof(T) == 2) ? 2 : 1;
+    constexpr int AS_STRIDE = BK + PAD_A;
+    constexpr int BS_STRIDE = BN + PAD_B;
+
+    __shared__ T As[BM * AS_STRIDE];
+    __shared__ T Bs[BK * BS_STRIDE];
+
+    //Same division as before except the new inner block dimension is accounted
+    const int thread_col = threadIdx.x % (BN / TN);
+    const int thread_row = threadIdx.x / (BN / TN);
+    constexpr int COLS_PER_ROW = BN / TN; // es. 32 / 4 = 8 thread per riga
+
+    const T* A_batch = A + static_cast<size_t>(batch) * M * K;
+    const T* B_batch = B + static_cast<size_t>(batch) * K * N;
+    Acc*     C_batch = C + static_cast<size_t>(batch) * M * N;
+
+    const T* A_tile = A_batch + static_cast<size_t>(block_row) * K;
+    const T* B_tile = B_batch + block_col;
+    Acc*     C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
+    int numThreads = (BM/TM) * (BN/TN);
+
+    const int strideA = numThreads / BK;
+    const int innerRowA = threadIdx.x / BK;
+    const int innerColA = threadIdx.x % BK;
+
+    const int strideB = numThreads / BN;
+    const int innerRowB = threadIdx.x / BN;
+    const int innerColB = threadIdx.x % BN;
+
+    T a_val[TM] = {0.0};
+    T b_val[TN] = {0.0};
+    Acc thread_results[TM * TN] = {0.0};
+
+
+    //"Move to the right(for A) and down(for B)" for loop
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        //Load vertically the elements of A (for loop strides the rows of A)
+        for (uint loadOffset = 0; loadOffset < BM; loadOffset += strideA) {
+            As[(innerRowA + loadOffset) * AS_STRIDE + innerColA] =
+                A_tile[(innerRowA + loadOffset) * K + innerColA];
+        }
+        //Load vertically the elements of B (for loop also strides the rows of B, possible missed coalescing in A(Coalescing is already there, just use K >= 32)
+        for (uint loadOffset = 0; loadOffset < BK; loadOffset += strideB) {
+            Bs[(innerRowB + loadOffset) * BS_STRIDE + innerColB] =
+                B_tile[(innerRowB + loadOffset) * N + innerColB];
+        }
+        __syncthreads();
+
+        A_tile += BK;
+        B_tile += static_cast<size_t>(BK) * N;
+
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            T a_val[TM] = {0.0};
+            T b_val[TN] = {0.0};
+            #pragma unroll
+            //Same as the 1D version of movement (right)
+            //Bank conflict qui determinato dalla grandezza di BK, visto che i thread caricano la matrice A verticalmente in base a quanti elementi orizzontali ho 
+            //Per ogni thread avrò un bank conflict su di essi, se tengo BK a 32, se scendo con TN teoricamente dovrebbe diminuire
+            for (int i = 0; i < TM; ++i) {
+                a_val[i] = As[(thread_row * TM + i) * AS_STRIDE + k];
+            }
+            //Same as the 1D but for the B matrix (right)
+            for(int i = 0;i < TN; ++i){
+                b_val[i] = Bs[k * BS_STRIDE + (thread_col + i * COLS_PER_ROW)];
+            }
+
+            //Entire reduction of sub-block assigned to the thread
+            for(int i = 0;i < TM;i++){
+                for(int j = 0;j < TN; j++){
+                    thread_results[i * TN + j] += (Acc)a_val[i] * (Acc)b_val[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+        for(int j = 0; j < TN; j++){
+            if (Fusion){
+                C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = max((Acc)0, (Acc)thread_results[i * TN + j]);
+            }else{
+                int col = thread_col + j * COLS_PER_ROW;
+                C_tile[static_cast<size_t>(thread_row * TM + i) * N + col] = thread_results[i * TN + j];
+            }
+        }    
+    }
+}
 
 template <typename T, typename Acc>
 double gemm_tiled_timed_2D(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
-    constexpr int BM = 64, BN = 64, BK = 8, TM = 8, TN = 8;
+    constexpr int BM = 64, BN = 64, BK = 64, TM = 4, TN = 4;
 
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
