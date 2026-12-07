@@ -215,9 +215,76 @@ __global__ void gemm_tiled_kernel(const T* __restrict__ A, const T* __restrict__
     }
 }
 
+template <typename T, typename Acc, int BM, int BN, int BK, int TM>
+__global__ void gemm_tiled_kernel_optimized(const T* __restrict__ A, const T* __restrict__ B, Acc* __restrict__ C, int M, int N, int K, int Bsize, bool Fusion) {
+    const int block_row = blockIdx.y * BM;
+    const int block_col = blockIdx.x * BN;
+    const int batch     = blockIdx.z;
+
+    constexpr int NT = (BM * BN) / TM;
+    __shared__ T As[BM * BK];
+    __shared__ T Bs[BK * BN];
+
+    const int thread_col = threadIdx.x % BN;
+    const int thread_row = threadIdx.x / BN;  
+
+    const T* A_batch = A + static_cast<size_t>(batch) * M * K;
+    const T* B_batch = B + static_cast<size_t>(batch) * K * N;
+    Acc*     C_batch = C + static_cast<size_t>(batch) * M * N;
+
+    const T* A_tile = A_batch + static_cast<size_t>(block_row) * K;
+    const T* B_tile = B_batch + block_col;
+    Acc*     C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
+
+    const int inner_row_a = threadIdx.x / BK;
+    const int inner_col_a = threadIdx.x % BK;
+    const int inner_row_b = threadIdx.x / BN;
+    const int inner_col_b = threadIdx.x % BN;
+
+    Acc acc[TM];
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) acc[i] = static_cast<T>(0.0f);
+
+    //"Swipe to the right" for loop
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        //Load of block performed by every thread in the grid, 64x8 matrices in this configuration
+        //A has probably uncoalesced accesses
+        for (int i = threadIdx.x; i < BM * BK; i += NT)
+            As[i] = A_tile[static_cast<size_t>(i / BK) * K + (i % BK)];
+        for (int i = threadIdx.x; i < BK * BN; i += NT)
+            Bs[i] = B_tile[static_cast<size_t>(i / BN) * N + (i % BN)];
+        __syncthreads();
+
+        A_tile += BK;
+        B_tile += static_cast<size_t>(BK) * N;
+
+        //B is kept fixed while A moves laterally to accumulate block (every thread accumulates 8 elements before moving)
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            T b_val = Bs[k * BN + thread_col];   
+            //This for is a rightward movement of the A matrix (thread_row * TM + i identifies the row and iterates along it, k moves along the column)
+            #pragma unroll
+            for (int i = 0; i < TM; ++i) {
+                T a_val = As[(thread_row * TM + i) * BK + k];
+                acc[i] += (Acc)a_val * (Acc)b_val;          
+            }
+        }
+        __syncthreads();
+    }
+
+    //Final reduction among all blocks spanning the K dimension
+    #pragma unroll
+    for (int i = 0; i < TM; ++i) {
+    if (Fusion)
+        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = max((Acc)0, (Acc)acc[i]);
+    else
+        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = acc[i];
+    }
+}
+
 template <typename T, typename Acc>
 double gemm_tiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
-    constexpr int BM = 64, BN = 64, BK = 8, TM = 8;
+    constexpr int BM = 32, BN = 32, BK = 32, TM = 4;
 
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);

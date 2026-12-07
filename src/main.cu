@@ -9,7 +9,7 @@
 #include "../include/cuda_gemm.cuh"
 
 int main() {
-    auto shapes = reduced_shapes();
+    auto shapes = small_shape();
     bool Epl = false;
     bool Fusion = false;
     const int n_reps = 1;
@@ -21,8 +21,8 @@ int main() {
 
     for (auto& s : shapes) {
         std::vector<float> A, B;
-        generate_matrix<float>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<float>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
         std::vector<float> C_cpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -134,7 +134,7 @@ int main() {
         cublasDestroy(handle);
     }
 
- 
+/* 
     printf("------------------  CuBlas FP16  -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
            "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
@@ -142,8 +142,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         size_t bytesA = static_cast<size_t>(s.M) * s.K * s.Bsize * sizeof(__half);
         size_t bytesB = static_cast<size_t>(s.K) * s.N * s.Bsize * sizeof(__half);
@@ -248,8 +248,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__nv_bfloat16> A, B;
-        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<__nv_bfloat16> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -358,8 +358,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<float> A, B;
-        generate_matrix<float>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<float>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -391,8 +391,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -424,8 +424,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__nv_bfloat16> A, B;
-        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -444,12 +444,12 @@ int main() {
             snprintf(rel_err_str, sizeof(rel_err_str), "n/a");
         }
 
-
         printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
+    */
 
     printf("------------------Float 32 -- SharedMem+RegisterBlock 1D-----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
@@ -552,7 +552,7 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
-
+    /*
     printf("------------------Float 32 -- SharedMem+RegisterBlock 2D -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
            "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
@@ -560,8 +560,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<float> A, B;
-        generate_matrix<float>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<float>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -594,8 +594,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -628,8 +628,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__nv_bfloat16> A, B;
-        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -663,8 +663,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<float> A, B;
-        generate_matrix<float>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<float>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -697,8 +697,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -731,8 +731,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__nv_bfloat16> A, B;
-        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__nv_bfloat16>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -765,8 +765,8 @@ int main() {
 
     for (const auto& s : shapes) {
         std::vector<__half> A, B;
-        generate_matrix<__half>(A, s.M, s.K, s.Bsize, /*seed=*/1234, 1.0f);
-        generate_matrix<__half>(B, s.K, s.N, s.Bsize,/*seed=*/5678, 1.0f);
+        generate_matrix<__half>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
+        generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
 
@@ -859,6 +859,7 @@ int main() {
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
                gpu_ms, gpu_gflops, rel_err_str);
     }
+    */
 
     for(auto &s : shapes){
         delete[] s.reference;
