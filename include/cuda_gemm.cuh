@@ -616,6 +616,132 @@ __global__ void gemm_warptiled_kernel(const T* __restrict__ A, const T* __restri
     const int warpIdx = threadIdx.x / WARPSIZE;
     const int warpCol = warpIdx % (BN / WN);
     const int warpRow = warpIdx / (BN / WN);
+    constexpr int A_CHUNK = TM * BK;
+    constexpr int A_LD    = A_CHUNK + 4 / sizeof(T);       // +1 float, +2 half, +4 int8
+    constexpr int AS_SIZE = BM * BK + (BM * BK) / 32;
+
+    //Number of M iteration depends on warp chunk size and thread chunk size
+    constexpr int WMITER = WN * WM / (TN * TM * WARPSIZE * WNITER);
+    constexpr int WSUBM = WM / WMITER;
+    constexpr int WSUBN = WN / WNITER;
+
+    //Thread in the subtile
+    const int threadIdxWarp = threadIdx.x % WARPSIZE;
+    const int threadColWarp = threadIdxWarp % (WSUBN / TN);
+    const int threadRowWarp = threadIdxWarp / (WSUBN / TN);
+
+    __shared__ T As[(BM / TM) * A_LD];
+    __shared__ T Bs[BK * BN];
+
+    const T* A_batch = A + static_cast<size_t>(batch) * M * K;
+    const T* B_batch = B + static_cast<size_t>(batch) * K * N;
+    Acc*     C_batch = C + static_cast<size_t>(batch) * M * N;
+
+    const T* A_tile = A_batch + static_cast<size_t>(block_row) * K;
+    const T* B_tile = B_batch + block_col;
+    Acc*       C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
+    int numThreads = (BM/WM)*(BN/WN)*WARPSIZE;
+
+    //Loading is the same ad 2D
+    const int strideA = numThreads / BK;
+    const int innerRowA = threadIdx.x / BK;
+    const int innerColA = threadIdx.x % BK;
+
+    const int strideB = numThreads / BN;
+    const int innerRowB = threadIdx.x / BN;
+    const int innerColB = threadIdx.x % BN;
+
+    T a_val[WMITER * TM] = {0.0};
+    T b_val[WNITER * TN] = {0.0};
+    T thread_results[WMITER * TM * TN * WNITER] = {0.0};
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        //Same loading structure as last kernel 
+        for (uint loadOffset = 0; loadOffset < BM; loadOffset += strideA) {
+            const int row = innerRowA + loadOffset;
+            As[(row / TM) * A_LD + (row % TM) * BK + innerColA] =
+                A_tile[row * K + innerColA];
+        }
+        for (uint loadOffset = 0; loadOffset < BK; loadOffset += strideB) {
+            Bs[(innerRowB + loadOffset) * BN + innerColB] =
+                B_tile[(innerRowB + loadOffset) * N + innerColB];
+        }
+        __syncthreads();
+
+        A_tile += BK;
+        B_tile += static_cast<size_t>(BK) * N;
+
+        int aBase[WMITER];
+        #pragma unroll
+        for (int i = 0; i < WMITER; ++i)
+            aBase[i] = (warpRow * WM / TM + i * WSUBM / TM + threadRowWarp) * A_LD;
+
+        //Again iterating over K (right and down)
+        #pragma unroll
+        for (int k = 0; k < BK; ++k) {
+            //WMITER works at warp level, TM works at thread level
+            #pragma unroll
+            for (int i = 0; i < WMITER; ++i) {
+                #pragma unroll
+                for (int j = 0; j < TM; ++j)
+                    a_val[i * TM + j] = As[aBase[i] + j * BK + k];   // j*BK+k costante dopo l'unroll
+            }
+
+            //WNITER works at warp level, TN works at thread level
+            for (int i = 0; i < WNITER; ++i) {
+                for(int j = 0; j < TN; ++j)
+                    b_val[i * TN + j] = Bs[k * BN + (warpCol * WN + i * WSUBN + threadColWarp * TN + j)];
+            }
+
+            //Thread reduction schema, (subRow * TM + i identifies the row, multiplied for WNITER * TN as leading dimension), (subCol * TN + j identifies a column)
+            for(int subRow = 0;subRow < WMITER; ++subRow){
+                for(int subCol = 0;subCol < WNITER; ++subCol){
+                    for(int i = 0; i < TM; ++i){
+                        for(int j = 0; j < TN; j++){
+                            thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j] +=
+                            a_val[subRow * TM + i] * b_val[subCol * TN + j];
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    //SubRow and SubCol is the division of the chunk for the warp to reduce, TM and TN are the elements every thread in the warp reduces
+    for(int subRow = 0;subRow < WMITER; ++subRow){
+        for(int subCol = 0;subCol < WNITER; ++subCol){
+            for(int i = 0; i < TM; ++i){
+                for(int j = 0; j < TN; j++){
+                    if (Fusion){
+                        C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
+                        + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
+                            = max((Acc)0, (Acc)thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j]);
+                    }else{
+                        C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
+                        + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
+                        = thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j];
+ 
+                    }
+                }
+            }
+        }
+    }
+}
+
+//Division in block, warps, threads
+template <typename T, typename Acc, int BM, int BN, int BK, int TM, int TN, int WN, int WM>
+__global__ void gemm_warptiled_kernel_optimized(const T* __restrict__ A, const T* __restrict__ B, Acc* __restrict__ C, int M, int N, int K, int Bsize, bool Fusion) {
+    const int block_row = blockIdx.y * BM;
+    const int block_col = blockIdx.x * BN;
+    const int batch     = blockIdx.z;
+    const int WNITER    = 2;
+
+    //Defining the space for every warp, same as before but on new sizes, dividing the block in warp chunks
+    constexpr int WARPSIZE = 32;
+    const int warpIdx = threadIdx.x / WARPSIZE;
+    const int warpCol = warpIdx % (BN / WN);
+    const int warpRow = warpIdx / (BN / WN);
 
     //Number of M iteration depends on warp chunk size and thread chunk size
     constexpr int WMITER = WN * WM / (TN * TM * WARPSIZE * WNITER);
@@ -636,7 +762,7 @@ __global__ void gemm_warptiled_kernel(const T* __restrict__ A, const T* __restri
 
     const T* A_tile = A_batch + static_cast<size_t>(block_row) * K;
     const T* B_tile = B_batch + block_col;
-    Acc*       C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
+    Acc*     C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
     int numThreads = (BM/WM)*(BN/WN)*WARPSIZE;
 
     //Loading is the same ad 2D
@@ -718,6 +844,7 @@ __global__ void gemm_warptiled_kernel(const T* __restrict__ A, const T* __restri
         }
     }
 }
+
 
 template <typename T, typename Acc>
 double gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
@@ -924,122 +1051,105 @@ double gemm_tensor_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int
 }
 
 
-template <typename T, typename Acc>
-__global__ void tiled_mma_kernel(T *A, T *B, Acc *C, int M, int N, int K, int Bsize, bool Fusion) {
-    const int BLKSIZE = 128;
-    const int SMEM_PAD = 8;
-    int numThreads = 256;
+template <typename T, typename Acc, int BM, int BN, int BK, int WM, int WN>
+__global__ void tiled_mma_kernel(const T* __restrict__ A, const T* __restrict__ B, Acc* __restrict__ C,
+                 int M, int N, int K, int Bsize, bool Fusion)
+{
+    constexpr int WMMA_M = 16, WMMA_N = 16, WMMA_K = 16;
+    constexpr int PAD = 8;
+    constexpr int WARPS_M = BM / WM;
+    constexpr int WARPS_N = BN / WN;
+    constexpr int NUM_THREADS = WARPS_M * WARPS_N * 32;
+    constexpr int FRAG_M = WM / WMMA_M;
+    constexpr int FRAG_N = WN / WMMA_N;
+    constexpr int LDA = BK + PAD;
+    constexpr int LDB = BN + PAD;
 
-    const int strideA = numThreads / BLKSIZE;
-    const int innerRowA = threadIdx.x / BLKSIZE;
-    const int innerColA = threadIdx.x % BLKSIZE;
+    static_assert(BM % WM == 0 && BN % WN == 0, "warp tile deve dividere il block tile");
+    static_assert(WM % WMMA_M == 0 && WN % WMMA_N == 0, "warp tile multiplo di 16");
+    static_assert(BK % WMMA_K == 0, "BK multiplo di 16");
+    static_assert((BM * LDA + BK * LDB) * sizeof(T) <= 48 * 1024, "smem statica > 48KB");
 
-    const int strideB = numThreads / BLKSIZE;
-    const int innerRowB = threadIdx.x / BLKSIZE;
-    const int innerColB = threadIdx.x % BLKSIZE;
+    const int warp_id = threadIdx.x / 32;
+    const int warp_m_offset = (warp_id / WARPS_N) * WM;
+    const int warp_n_offset = (warp_id % WARPS_N) * WN;
 
-    int warp_id = threadIdx.x / WARP_SIZE;
-    const int warp_row = warp_id / 4; 
-    const int warp_col = warp_id % 4; 
-
-    const int block_row = blockIdx.y * BLKSIZE;
-    const int block_col = blockIdx.x * BLKSIZE;
+    const int block_row = blockIdx.y * BM;
+    const int block_col = blockIdx.x * BN;
     const int batch     = blockIdx.z;
 
-    const int warp_m_offset = warp_row * 64;
-    const int warp_n_offset = warp_col * 32;
+    const T* A_tile  = A + (size_t)batch * M * K + (size_t)block_row * K;
+    const T* B_tile  = B + (size_t)batch * K * N + block_col;
+    Acc*     C_batch = C + (size_t)batch * M * N;
 
-    const T* A_batch = A + static_cast<size_t>(batch) * M * K;
-    const T* B_batch = B + static_cast<size_t>(batch) * K * N;
-    Acc*     C_batch = C + static_cast<size_t>(batch) * M * N;
+    __shared__ T As[BM * LDA];
+    __shared__ T Bs[BK * LDB];
 
-    const T* A_tile = A_batch + static_cast<size_t>(block_row) * K;
-    const T* B_tile = B_batch + block_col;
-    Acc*   C_tile = C_batch + static_cast<size_t>(block_row) * N + block_col;
-
-    __shared__ T As[BLKSIZE*(BLKSIZE+SMEM_PAD)];
-    __shared__ T Bs[BLKSIZE*(BLKSIZE+SMEM_PAD)];
-    const int SMEM_LD = BLKSIZE + SMEM_PAD;
-
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_frag[4][2];
+    wmma::fragment<wmma::accumulator, WMMA_M, WMMA_N, WMMA_K, float> c_frag[FRAG_M][FRAG_N];
     #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < FRAG_M; i++)
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < FRAG_N; j++)
             wmma::fill_fragment(c_frag[i][j], 0.0f);
-        }
-    }
 
-    for (int k0 = 0; k0 < K; k0 += BLKSIZE) {
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        // A: tile BM x BK, thread consecutivi su colonne consecutive (coalesced)
         #pragma unroll
-        for (uint loadOffset = 0; loadOffset < BLKSIZE; loadOffset += strideA) {
-            As[(innerRowA + loadOffset) * SMEM_LD + innerColA] =
-                A_tile[(innerRowA + loadOffset) * K + innerColA];
+        for (int idx = threadIdx.x; idx < BM * BK; idx += NUM_THREADS) {
+            int r = idx / BK, c = idx % BK;
+            As[r * LDA + c] = A_tile[(size_t)r * K + c];
         }
+        // B: tile BK x BN
         #pragma unroll
-        for (uint loadOffset = 0; loadOffset < BLKSIZE; loadOffset += strideB) {
-            Bs[(innerRowB + loadOffset) * SMEM_LD + innerColB] =
-                B_tile[(innerRowB + loadOffset) * N + innerColB];
+        for (int idx = threadIdx.x; idx < BK * BN; idx += NUM_THREADS) {
+            int r = idx / BN, c = idx % BN;
+            Bs[r * LDB + c] = B_tile[(size_t)r * N + c];
         }
         __syncthreads();
 
-        A_tile += BLKSIZE;
-        B_tile += static_cast<size_t>(BLKSIZE) * N;
+        A_tile += BK;
+        B_tile += (size_t)BK * N;
 
-        for (int k_step = 0; k_step < BLKSIZE; k_step += 16) {
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, T, wmma::row_major> a_frag[4];
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, T, wmma::row_major> b_frag[2];
-
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                int row_a = warp_m_offset + (i * 16);
-                wmma::load_matrix_sync(a_frag[i], &As[row_a * SMEM_LD + k_step], SMEM_LD);
-            }
+        #pragma unroll
+        for (int k_step = 0; k_step < BK; k_step += WMMA_K) {
+            wmma::fragment<wmma::matrix_a, WMMA_M, WMMA_N, WMMA_K, T, wmma::row_major> a_frag[FRAG_M];
+            wmma::fragment<wmma::matrix_b, WMMA_M, WMMA_N, WMMA_K, T, wmma::row_major> b_frag[FRAG_N];
 
             #pragma unroll
-            for (int j = 0; j < 2; j++) {
-                int col_b = warp_n_offset + (j * 16);
-                wmma::load_matrix_sync(b_frag[j], &Bs[k_step * SMEM_LD + col_b], SMEM_LD);
-            }
+            for (int i = 0; i < FRAG_M; i++)
+                wmma::load_matrix_sync(a_frag[i],
+                    &As[(warp_m_offset + i * WMMA_M) * LDA + k_step], LDA);
+            #pragma unroll
+            for (int j = 0; j < FRAG_N; j++)
+                wmma::load_matrix_sync(b_frag[j],
+                    &Bs[k_step * LDB + warp_n_offset + j * WMMA_N], LDB);
 
             #pragma unroll
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < FRAG_M; i++)
                 #pragma unroll
-                for (int j = 0; j < 2; j++) {
+                for (int j = 0; j < FRAG_N; j++)
                     wmma::mma_sync(c_frag[i][j], a_frag[i], b_frag[j], c_frag[i][j]);
-                    
-                }
-            }
         }
         __syncthreads();
     }
 
     #pragma unroll
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < FRAG_M; i++) {
         #pragma unroll
-        for (int j = 0; j < 2; j++) {
-            int global_r = block_row + warp_m_offset + (i * 16);
-            int global_c = block_col + warp_n_offset + (j * 16);
-
-            if (Fusion){
-                    for(int h = 0; h < c_frag[i][j].num_elements; h++){
-                        c_frag[i][j].x[h] = max((Acc)0, c_frag[i][j].x[h]);
-                }
+        for (int j = 0; j < FRAG_N; j++) {
+            const int gr = block_row + warp_m_offset + i * WMMA_M;
+            const int gc = block_col + warp_n_offset + j * WMMA_N;
+            if (Fusion) {
+                #pragma unroll
+                for (int h = 0; h < c_frag[i][j].num_elements; h++)
+                    c_frag[i][j].x[h] = fmaxf(0.0f, c_frag[i][j].x[h]);
             }
-
-
-            if (global_r < M && global_c < N) {
-                wmma::store_matrix_sync(
-                    &C_batch[global_r * N + global_c],
-                    c_frag[i][j],
-                    N,
-                    wmma::mem_row_major
-                );
-            }
+            if (gr < M && gc < N)
+                wmma::store_matrix_sync(&C_batch[(size_t)gr * N + gc],
+                                        c_frag[i][j], N, wmma::mem_row_major);
         }
     }
 }
-
 
 
 template <typename T, typename Acc>
@@ -1048,7 +1158,12 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
     size_t bytesC = static_cast<size_t>(M) * N * Bsize * sizeof(Acc);
 
-    int BLKSIZE =  128;
+    const int BM = 32;
+    const int BN = 32;
+    const int BK = 32;
+    const int WM = 16;
+    const int WN = 16;
+
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
     double times[n_reps] = {0.0f};
@@ -1058,15 +1173,16 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
 
     CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+    int NTHREADS = (BM / WM) * (BN / WN) * 32;
 
-    dim3 blockDim(256, 1, 1); 
-    dim3 gridDim((N + BLKSIZE - 1) / BLKSIZE, (M + BLKSIZE - 1) / BLKSIZE, Bsize);
+    dim3 blockDim(NTHREADS);
+    dim3 gridDim(N / BN, M / BM, Bsize);
 
     cudaFuncSetAttribute(
-        tiled_mma_kernel<T, Acc>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024
+        tiled_mma_kernel<T, Acc, BM, BN, BK, WM, WN>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 * 1024
     );
 
-    tiled_mma_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
+    tiled_mma_kernel<T, Acc, BM, BN, BK, WM, WN><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
 
     if (Epl){
         dim3 blockDim(16, 16, 1);
@@ -1085,9 +1201,9 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
     for (int r = 0; r < n_reps; ++r) {
         CUDA_CHECK(cudaEventRecord(start));
 
-        dim3 blockDim(256, 1, 1); 
-        dim3 gridDim((N + BLKSIZE - 1) / BLKSIZE, (M + BLKSIZE - 1) / BLKSIZE, Bsize);
-        tiled_mma_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
+        dim3 blockDim(NTHREADS);
+        dim3 gridDim(N / BN, M / BM, Bsize);
+        tiled_mma_kernel<T, Acc, BM, BN, BK, WM, WN><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
 
         if (Epl){
             dim3 blockDim(16, 16, 1);

@@ -551,7 +551,6 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
-    */
 
     printf("------------------Float 32 -- SharedMem+RegisterBlock 2D -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
@@ -655,7 +654,6 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
-    /*
 
     printf("------------------FLOAT 32 -- Warptile kernel -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
@@ -759,6 +757,7 @@ int main() {
                gpu_ms, gpu_gflops, rel_err_str);
     }
 
+
     printf("------------------FLOAT 16 / F32 Accumulation -- Tensor Core Basic -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
            "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
@@ -792,6 +791,9 @@ int main() {
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
                gpu_ms, gpu_gflops, rel_err_str);
     }
+
+
+*/
 
     printf("------------------Float 16 / F32 Accumulation -- Tensor Core Advanced -----------------\n");
     printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
@@ -860,7 +862,6 @@ int main() {
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
                gpu_ms, gpu_gflops, rel_err_str);
     }
-    */
 
     for(auto &s : shapes){
         delete[] s.reference;
