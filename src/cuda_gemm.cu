@@ -103,6 +103,7 @@ __global__ void tiled_mma_kernel_tf32(float *A, float *B, float *C, int M, int N
 
             if (Fusion){
                     for(int h = 0; h < c_frag[i][j].num_elements; h++){
+                        c_frag[i][j].x[h] += (float)BIAS;
                         c_frag[i][j].x[h] = max((float)0, c_frag[i][j].x[h]);
                 }
             }

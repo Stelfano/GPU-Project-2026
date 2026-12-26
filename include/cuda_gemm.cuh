@@ -22,6 +22,7 @@ using namespace nvcuda;
     } while (0)
 
 #define WARP_SIZE 32
+#define BIAS 0.1
 
 template <typename T, typename Acc>
 __global__ void gemm_naive_kernel(const T* __restrict__ A,const T* __restrict__ B, Acc* __restrict__ C, int M, int N, int K, int Bsize, bool Fusion) {
@@ -83,8 +84,36 @@ __global__ void naiveReLU(Acc *C, int M, int N, int Bsize){
     }
 }
 
+template <typename Acc>
+__global__ void naiveGeLU(Acc *C, int M, int N, int Bsize){
+
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int batch = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (row < M && col < N && batch < Bsize) {
+        size_t pos = static_cast<size_t>(row) * N + col + static_cast<size_t>(batch)*(M*N);
+        C[pos] = (float)0.5 * C[pos] * (1 + std::tanh(std::sqrt(2/3.141593) * C[pos] + 0.044715 * std::pow(C[pos], 3)));
+    }
+    
+}
+
+template <typename Acc>
+__global__ void addBias(Acc *C, int M, int N, int Bsize, Acc bias){
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int batch = blockIdx.z * blockDim.z + threadIdx.z;
+
+    if (row < M && col < N && batch < Bsize) {
+        size_t pos = static_cast<size_t>(row) * N + col + static_cast<size_t>(batch)*(M*N);
+        C[pos] += bias;
+    }
+    
+}
+
+
 template <typename T, typename Acc>
-double gemm_cuda_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
+double* gemm_cuda_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
 
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
@@ -92,14 +121,14 @@ double gemm_cuda_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K
 
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
-    double times[n_reps] = {0.0f};
+    double *times = new double[n_reps*3];
+
     CUDA_CHECK(cudaMalloc(&d_A, bytesA));
     CUDA_CHECK(cudaMalloc(&d_B, bytesB));
     CUDA_CHECK(cudaMalloc(&d_C, bytesC));
 
     CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
-    const int SplitK = 4;
 
     dim3 blockDim(16, 16, 1);
     dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
@@ -107,48 +136,79 @@ double gemm_cuda_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K
                  (Bsize + blockDim.z - 1) / blockDim.z);
 
     
+    gemm_naive_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
     if (Epl){
-        gemm_naive_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
-    }else{
-        gemm_naive_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
+
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
 
     for (int r = 0; r < n_reps; ++r) {
-    CUDA_CHECK(cudaEventRecord(start));
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
+
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaEventRecord(start));
 
         gemm_naive_kernel<T, Acc><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
         if(Epl){
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
         }
 
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
 
-        float ms_total = 0;
-        CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        times[r] = (double)ms_total;
-    }
-    std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaEventRecord(stop));
-    CUDA_CHECK(cudaEventSynchronize(stop));
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
 
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
+
+        float ms_total = 0;
+        float h2dTotal = 0;
+        float eteTotal = 0;
+
+        CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
+
+        times[r] = (double)ms_total;
+        times[r+n_reps] = (double)h2dTotal;
+        times[r+n_reps*2] = (double)eteTotal;
+    }
+
+    std::sort(times, times + n_reps);
+    std::sort(times+n_reps, times+n_reps*2);
+    std::sort(times+n_reps*2, times+n_reps*3);
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
-
+    return times;
 }
 
 template <typename T, typename Acc, int BM, int BN, int BK, int TM>
@@ -208,10 +268,14 @@ __global__ void gemm_tiled_kernel(const T* __restrict__ A, const T* __restrict__
     //Final reduction among all blocks spanning the K dimension
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
-    if (Fusion)
-        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = max((Acc)0, (Acc)acc[i]);
-    else
-        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = acc[i];
+        if (Fusion){
+            acc[i] += BIAS;
+            C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = max((Acc)0, (Acc)acc[i]);
+            //C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] =  (float)0.5 * acc[i] * (1 + std::tanh(std::sqrt(2/3.141593) * acc[i] + 0.044715 * std::pow(acc[i], 3)));
+        }
+        else{
+            C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = acc[i];
+        }
     }
 }
 
@@ -275,16 +339,19 @@ __global__ void gemm_tiled_kernel_optimized(const T* __restrict__ A, const T* __
     //Final reduction among all blocks spanning the K dimension
     #pragma unroll
     for (int i = 0; i < TM; ++i) {
-    if (Fusion)
-        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = max((Acc)0, (Acc)acc[i]);
-    else
-        C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = acc[i];
+        if (Fusion){
+            acc[i] += (Acc)BIAS;
+            C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = max((Acc)0, (Acc)acc[i]);
+            //C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] =  (float)0.5 * acc[i] * (1 + std::tanh(std::sqrt(2/3.141593) * acc[i] + 0.044715 * std::pow(acc[i], 3)));
+        }else{
+            C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] = acc[i];
+        }
     }
 }
 
 template <typename T, typename Acc>
-double gemm_tiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
-    constexpr int BM = 32, BN = 32, BK = 32, TM = 4;
+double* gemm_tiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
+    constexpr int BM = 32, BN = 32, BK = 8, TM = 4;
 
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
@@ -292,7 +359,7 @@ double gemm_tiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int 
 
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
-    double times[n_reps] = {0.0f};
+    double* times = new double[n_reps*3];
     CUDA_CHECK(cudaMalloc(&d_A, bytesA));
     CUDA_CHECK(cudaMalloc(&d_B, bytesB));
     CUDA_CHECK(cudaMalloc(&d_C, bytesC));
@@ -308,43 +375,82 @@ double gemm_tiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int 
         dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
                  (M + blockDim.y - 1) / blockDim.y,
                  (Bsize + blockDim.z - 1) / blockDim.z);
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
     }
-
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
 
     for (int r = 0; r < n_reps; ++r) {
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
+
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
+        dim3 blockDim((BM * BN) / TM);          
+        dim3 gridDim(N / BN, M / BM, Bsize);
+
         CUDA_CHECK(cudaEventRecord(start));
         gemm_tiled_kernel<T, Acc, BM, BN, BK, TM><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
-        dim3 blockDim(16, 16, 1);
-        dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
+        
+        if(Epl){
+            dim3 blockDim(16, 16, 1);
+            dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
-        if(Epl)
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
+        }
 
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
+
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
 
         float ms_total = 0.0f;
+        float h2dTotal = 0.0f;
+        float eteTotal = 0.0f;
+
         CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
         times[r] = ms_total;
+        times[r + n_reps] = ms_total;
+        times[r + n_reps*2] = ms_total;
     }
-    std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+    std::sort(times, times + n_reps );
+    std::sort(times + n_reps, times + n_reps * 2 );
+    std::sort(times + n_reps*2, times + n_reps * 3 );
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
+    return times;
 }
 
 
@@ -428,7 +534,10 @@ __global__ void gemm_tiled_kernel_2D(const T* __restrict__ A, const T* __restric
     for (int i = 0; i < TM; ++i) {
         for(int j = 0; j < TN; j++){
             if (Fusion){
+                thread_results[i * TN + j] += BIAS;
                 C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = max((Acc)0, (Acc)thread_results[i * TN + j]);
+                // GELU C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] =  (float)0.5 * thread_results[i * TN + j] * (1 + std::tanh(std::sqrt(2/3.141593) * thread_results[i * TN + j] + 0.044715 * std::pow(thread_results[i * TN + j], 3)));
+
             }else{
                 C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = (Acc)thread_results[i * TN + j];
             }
@@ -484,7 +593,7 @@ __global__ void gemm_tiled_kernel_2D_optimized(const T* __restrict__ A, const T*
             As[(innerRowA + loadOffset) * AS_STRIDE + innerColA] =
                 A_tile[(innerRowA + loadOffset) * K + innerColA];
         }
-        //Load vertically the elements of B (for loop also strides the rows of B, possible missed coalescing in A(Coalescing is already there, just use K >= 32)
+        //Load vertically the azzera la memoria. Se il kerneelements of B (for loop also strides the rows of B, possible missed coalescing in A(Coalescing is already there, just use K >= 32)
         for (uint loadOffset = 0; loadOffset < BK; loadOffset += strideB) {
             Bs[(innerRowB + loadOffset) * BS_STRIDE + innerColB] =
                 B_tile[(innerRowB + loadOffset) * N + innerColB];
@@ -524,7 +633,10 @@ __global__ void gemm_tiled_kernel_2D_optimized(const T* __restrict__ A, const T*
     for (int i = 0; i < TM; ++i) {
         for(int j = 0; j < TN; j++){
             if (Fusion){
+                thread_results[i * TN + j] += (Acc)BIAS;
                 C_tile[static_cast<size_t>(thread_row * TM + i) * N + (thread_col * TN + j)] = max((Acc)0, (Acc)thread_results[i * TN + j]);
+                // GELU C_tile[static_cast<size_t>(thread_row * TM + i) * N + thread_col] =  (float)0.5 * thread_results[i * TN + j] * (1 + std::tanh(std::sqrt(2/3.141593) * thread_results[i * TN + j] + 0.044715 * std::pow(thread_results[i * TN + j], 3)));
+
             }else{
                 int col = thread_col + j * COLS_PER_ROW;
                 C_tile[static_cast<size_t>(thread_row * TM + i) * N + col] = thread_results[i * TN + j];
@@ -550,7 +662,7 @@ double gemm_tiled_timed_2D(const T* h_A, const T* h_B, Acc* h_C, int M, int N, i
     CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
 
-    dim3 blockDim((BM / TM) * (BN / TN));          
+    dim3 blockDim((BM * BN) / TM);          
     dim3 gridDim(N / BN, M / BM, Bsize);
 
     gemm_tiled_kernel_2D<T, Acc, BM, BN, BK, TM, TN><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
@@ -561,19 +673,34 @@ double gemm_tiled_timed_2D(const T* h_A, const T* h_B, Acc* h_C, int M, int N, i
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
+       
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
 
     for (int r = 0; r < n_reps; ++r) {
-        CUDA_CHECK(cudaEventRecord(start));
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
 
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaEventRecord(start));
         dim3 blockDim((BM / TM) * (BN / TN));          
         dim3 gridDim(N / BN, M / BM, Bsize);
+
         gemm_tiled_kernel_2D<T, Acc, BM, BN, BK, TM, TN><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
 
         if (Epl){
@@ -582,25 +709,46 @@ double gemm_tiled_timed_2D(const T* h_A, const T* h_B, Acc* h_C, int M, int N, i
                 (M + blockDim.y - 1) / blockDim.y,
                 (Bsize + blockDim.z - 1) / blockDim.z);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
         }
 
-        CUDA_CHECK(cudaEventRecord(stop));
+         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
 
-        float ms_total = 0.0f;
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
+
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
+
+        float ms_total = 0;
+        float h2dTotal = 0;
+        float eteTotal = 0;
+
         CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        times[r] = ms_total;
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
+
+        times[r] = (double)ms_total;
+        times[r+n_reps] = (double)h2dTotal;
+        times[r+n_reps*2] = (double)eteTotal;
     }
     std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+    std::sort(times+n_reps, times+n_reps*2);
+    std::sort(times+n_reps*2, times+n_reps*3);
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
+    return times;
 }
 
 //Division in block, warps, threads
@@ -714,9 +862,15 @@ __global__ void gemm_warptiled_kernel(const T* __restrict__ A, const T* __restri
             for(int i = 0; i < TM; ++i){
                 for(int j = 0; j < TN; j++){
                     if (Fusion){
+                        Acc Tr = (Acc)thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j];
+                        Tr += (Acc)BIAS;
                         C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
                         + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
-                            = max((Acc)0, (Acc)thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j]);
+                            = max((Acc)0, Tr);
+                        //Questo va un po' ridotto forse prima di mettere la GeLU
+                        //C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
+                        //+ (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
+                        //    = (float)0.5 * Tr * (1 + std::tanh(std::sqrt(2/3.141593) * Tr + 0.044715 * std::pow(Tr, 3)));
                     }else{
                         C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
                         + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
@@ -830,9 +984,15 @@ __global__ void gemm_warptiled_kernel_optimized(const T* __restrict__ A, const T
             for(int i = 0; i < TM; ++i){
                 for(int j = 0; j < TN; j++){
                     if (Fusion){
+                        Acc Tr = (Acc)thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j];
+                        Tr += (Acc)BIAS;
                         C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
                         + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
                             = max((Acc)0, (Acc)thread_results[(subRow * TM + i) * (WNITER * TN) + (subCol * TN) + j]);
+
+                        //C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
+                        //+ (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
+                        //    = (float)0.5 * Tr * (1 + std::tanh(std::sqrt(2/3.141593) * Tr + 0.044715 * std::pow(Tr, 3)));
                     }else{
                         C_tile[(warpRow * WM + subRow * WSUBM + threadRowWarp * TM + i) * N
                         + (warpCol * WN + subCol * WSUBN + threadColWarp * TN + j)]
@@ -847,7 +1007,7 @@ __global__ void gemm_warptiled_kernel_optimized(const T* __restrict__ A, const T
 
 
 template <typename T, typename Acc>
-double gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
+double* gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
     constexpr int BM = 64, BN = 64, BK = 8, TM = 4, TN = 4, WN = 32, WM = 64;
 
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
@@ -856,10 +1016,11 @@ double gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, 
 
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
-    double times[n_reps] = {0.0f};
+    double *times = new double[n_reps*3];
     CUDA_CHECK(cudaMalloc(&d_A, bytesA));
     CUDA_CHECK(cudaMalloc(&d_B, bytesB));
     CUDA_CHECK(cudaMalloc(&d_C, bytesC));
+
     CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
 
@@ -877,16 +1038,32 @@ double gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, 
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
 
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
+
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
+
 
     for (int r = 0; r < n_reps; ++r) {
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
+
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
         CUDA_CHECK(cudaEventRecord(start));
         dim3 blockDim(NUM_THREADS); 
         dim3 gridDim(N / BN, M / BM, Bsize);
@@ -897,26 +1074,47 @@ double gemm_warptiled_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, 
             dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
                 (M + blockDim.y - 1) / blockDim.y,
                 (Bsize + blockDim.z - 1) / blockDim.z);
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);           
         }
 
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
 
-        float ms_total = 0.0f;
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
+
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
+
+        float ms_total = 0;
+        float h2dTotal = 0;
+        float eteTotal = 0;
+
         CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        times[r] = ms_total;
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
+
+        times[r] = (double)ms_total;
+        times[r+n_reps] = (double)h2dTotal;
+        times[r+n_reps*2] = (double)eteTotal;
     }
     std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+    std::sort(times+n_reps, times+n_reps*2);
+    std::sort(times+n_reps*2, times+n_reps*3);
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
+    return times;
 }
 
 
@@ -965,7 +1163,9 @@ __global__ void batched_mma_kernel(T *a, T *b, Acc *c, int M, int N, int K, int 
             if (Fusion){
                 #pragma unroll
                 for(int i = 0;i < acc_frag.num_elements;i++){
+                    acc_frag.x[i] += (Acc)BIAS;
                     acc_frag.x[i] = max((Acc)0, acc_frag.x[i]);
+                    //acc_fram.x[i] = (float)0.5 * acc_frag.x[i] * (1 + std::tanh(std::sqrt(2/3.141593) * acc_frag.x[i] + 0.044715 * std::pow(acc_frag.x[i], 3)));
                 }
                 wmma::store_matrix_sync(c + cBatch + cRow * ldc + cCol, acc_frag, ldc, wmma::mem_row_major);
             }else{
@@ -977,14 +1177,15 @@ __global__ void batched_mma_kernel(T *a, T *b, Acc *c, int M, int N, int K, int 
 
 
 template <typename T, typename Acc>
-double gemm_tensor_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
+double* gemm_tensor_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
     size_t bytesC = static_cast<size_t>(M) * N * Bsize * sizeof(Acc);
 
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
-    double times[n_reps] = {0.0f};
+    double *times = new double[n_reps*3];
+
     CUDA_CHECK(cudaMalloc(&d_A, bytesA));
     CUDA_CHECK(cudaMalloc(&d_B, bytesB));
     CUDA_CHECK(cudaMalloc(&d_C, bytesC));
@@ -1005,18 +1206,34 @@ double gemm_tensor_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int
         dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
+
+
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
+
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
 
     for (int r = 0; r < n_reps; ++r) {
-        CUDA_CHECK(cudaEventRecord(start));
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
 
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaEventRecord(start));
         dim3 blockDim(128, 4);
         dim3 gridDim;
         gridDim.x = (M + (BLKSIZE * blockDim.x / 32 - 1)) / (BLKSIZE * blockDim.x / 32);
@@ -1029,25 +1246,47 @@ double gemm_tensor_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int
             dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
         }
+        
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
 
-        float ms_total = 0.0f;
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
+
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
+
+        float ms_total = 0;
+        float h2dTotal = 0;
+        float eteTotal = 0;
+
         CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        times[r] = ms_total;
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
+
+        times[r] = (double)ms_total;
+        times[r+n_reps] = (double)h2dTotal;
+        times[r+n_reps*2] = (double)eteTotal;
     }
     std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+    std::sort(times+n_reps, times+n_reps*2);
+    std::sort(times+n_reps*2, times+n_reps*3);
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
+    return times;
 }
 
 
@@ -1141,8 +1380,11 @@ __global__ void tiled_mma_kernel(const T* __restrict__ A, const T* __restrict__ 
             const int gc = block_col + warp_n_offset + j * WMMA_N;
             if (Fusion) {
                 #pragma unroll
-                for (int h = 0; h < c_frag[i][j].num_elements; h++)
+                for (int h = 0; h < c_frag[i][j].num_elements; h++){
+                    c_frag[i][j].x[h] += (Acc)BIAS;
                     c_frag[i][j].x[h] = fmaxf(0.0f, c_frag[i][j].x[h]);
+                    //c_frag[i][j].x[h] = (float)0.5 * c_frag[i][j].x[h] * (1 + std::tanh(std::sqrt(2/3.141593) * c_frag[i][j].x[h] + 0.044715 * std::pow(c_frag[i][j].x[h], 3)));
+                }
             }
             if (gr < M && gc < N)
                 wmma::store_matrix_sync(&C_batch[(size_t)gr * N + gc],
@@ -1153,7 +1395,7 @@ __global__ void tiled_mma_kernel(const T* __restrict__ A, const T* __restrict__ 
 
 
 template <typename T, typename Acc>
-double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
+double* gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl) {
     size_t bytesA = static_cast<size_t>(M) * K * Bsize * sizeof(T);
     size_t bytesB = static_cast<size_t>(K) * N * Bsize * sizeof(T);
     size_t bytesC = static_cast<size_t>(M) * N * Bsize * sizeof(Acc);
@@ -1166,7 +1408,7 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
 
     T *d_A = nullptr, *d_B = nullptr;
     Acc *d_C = nullptr;
-    double times[n_reps] = {0.0f};
+    double *times = new double[n_reps*3];
     CUDA_CHECK(cudaMalloc(&d_A, bytesA));
     CUDA_CHECK(cudaMalloc(&d_B, bytesB));
     CUDA_CHECK(cudaMalloc(&d_C, bytesC));
@@ -1189,18 +1431,32 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
         dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
             (M + blockDim.y - 1) / blockDim.y,
             (Bsize + blockDim.z - 1) / blockDim.z);
+        addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
         naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
     }
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    cudaEvent_t start, stop;
+    cudaEvent_t start, stop, h2dStart, h2dStop, eteStart, eteStop;
+
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
+    CUDA_CHECK(cudaEventCreate(&h2dStart));
+    CUDA_CHECK(cudaEventCreate(&h2dStop));
+    CUDA_CHECK(cudaEventCreate(&eteStart));
+    CUDA_CHECK(cudaEventCreate(&eteStop));
 
     for (int r = 0; r < n_reps; ++r) {
-        CUDA_CHECK(cudaEventRecord(start));
+        CUDA_CHECK(cudaEventRecord(eteStart));
+        CUDA_CHECK(cudaMalloc(&d_A, bytesA));
+        CUDA_CHECK(cudaMalloc(&d_B, bytesB));
+        CUDA_CHECK(cudaMalloc(&d_C, bytesC));
 
+        CUDA_CHECK(cudaEventRecord(h2dStart));
+        CUDA_CHECK(cudaMemcpy(d_A, h_A, bytesA, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_B, h_B, bytesB, cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(cudaEventRecord(start));
         dim3 blockDim(NTHREADS);
         dim3 gridDim(N / BN, M / BM, Bsize);
         tiled_mma_kernel<T, Acc, BM, BN, BK, WM, WN><<<gridDim, blockDim>>>(d_A, d_B, d_C, M, N, K, Bsize, Fusion);
@@ -1210,26 +1466,47 @@ double gemm_tensor_staged_timed(const T* h_A, const T* h_B, Acc* h_C, int M, int
             dim3 gridDim((N + blockDim.x - 1) / blockDim.x,
                 (M + blockDim.y - 1) / blockDim.y,
                 (Bsize + blockDim.z - 1) / blockDim.z);
+            addBias<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize, (Acc)0.1);
             naiveReLU<Acc><<<gridDim, blockDim>>>(d_C, M, N, Bsize);
         }
         CUDA_CHECK(cudaEventRecord(stop));
         CUDA_CHECK(cudaEventSynchronize(stop));
 
-        float ms_total = 0.0f;
+        CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventRecord(h2dStop));
+        CUDA_CHECK(cudaEventSynchronize(h2dStop));
+
+        CUDA_CHECK(cudaFree(d_A));
+        CUDA_CHECK(cudaFree(d_B));
+        CUDA_CHECK(cudaFree(d_C));
+        CUDA_CHECK(cudaEventRecord(eteStop));
+        CUDA_CHECK(cudaEventSynchronize(eteStop));
+
+        float ms_total = 0;
+        float h2dTotal = 0;
+        float eteTotal = 0;
+
         CUDA_CHECK(cudaEventElapsedTime(&ms_total, start, stop));
-        times[r] = ms_total;
+        CUDA_CHECK(cudaEventElapsedTime(&h2dTotal, h2dStart, h2dStop));
+        CUDA_CHECK(cudaEventElapsedTime(&eteTotal, eteStart, eteStop));
+
+        times[r] = (double)ms_total;
+        times[r+n_reps] = (double)h2dTotal;
+        times[r+n_reps*2] = (double)eteTotal;
     }
 
     std::sort(times, times + n_reps);
-    CUDA_CHECK(cudaMemcpy(h_C, d_C, bytesC, cudaMemcpyDeviceToHost));
+    std::sort(times+n_reps, times+n_reps*2);
+    std::sort(times+n_reps*2, times+n_reps*3);
 
     CUDA_CHECK(cudaEventDestroy(start));
     CUDA_CHECK(cudaEventDestroy(stop));
-    CUDA_CHECK(cudaFree(d_A));
-    CUDA_CHECK(cudaFree(d_B));
-    CUDA_CHECK(cudaFree(d_C));
+    CUDA_CHECK(cudaEventDestroy(h2dStart));
+    CUDA_CHECK(cudaEventDestroy(h2dStop));
+    CUDA_CHECK(cudaEventDestroy(eteStart));
+    CUDA_CHECK(cudaEventDestroy(eteStop));
 
-    return times[n_reps/2];
+    return times;
 }
 
 double gemm_tensor_tf32(const float* h_A, const float* h_B, float* h_C, int M, int N, int K, int Bsize, int n_reps, bool Fusion, bool Epl);

@@ -3,20 +3,21 @@
 #include <vector>
 #include <typeinfo>
 #include "cublas_v2.h"
+#include <chrono>
 
 #include "../include/common.cuh"
 #include "../include/cpu_gemm.h"
 #include "../include/cuda_gemm.cuh"
 
 int main() {
-    auto shapes = small_shape();
+    auto shapes = default_shapes();
     bool Epl = false;
     bool Fusion = false;
-    const int n_reps = 1;
+    const int n_reps = 30;
 
     printf("------------------  CuBlas FP32  -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (auto& s : shapes) {
@@ -87,6 +88,7 @@ int main() {
                 dim3 gridDim((s.N + blockDim.x - 1) / blockDim.x,
                     (s.M + blockDim.y - 1) / blockDim.y,
                     (s.Bsize + blockDim.z - 1) / blockDim.z);
+                addBias<float><<<gridDim, blockDim>>>(d_C, s.M, s.N, s.Bsize, (float)0.1);
                 naiveReLU<float><<<gridDim, blockDim>>>(d_C, s.M, s.N, s.Bsize);
             }
             cudaEventRecord(stop);
@@ -352,19 +354,19 @@ int main() {
     }
 
     printf("------------------Float 32-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
-
     for (const auto& s : shapes) {
         std::vector<float> A, B;
         generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
         generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_cuda_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_cuda_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2]);
        
         double max_abs_err;
         double mean_rel_err;
@@ -378,15 +380,15 @@ int main() {
             snprintf(rel_err_str, sizeof(rel_err_str), "n/a");
         }
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
 
     printf("------------------Float 16-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+     printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -395,9 +397,10 @@ int main() {
         generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_cuda_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_cuda_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2]);
        
         double max_abs_err;
         double mean_rel_err;
@@ -411,15 +414,15 @@ int main() {
             snprintf(rel_err_str, sizeof(rel_err_str), "n/a");
         }
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
     
     printf("------------------BFloat 16-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+     printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -428,9 +431,10 @@ int main() {
         generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_cuda_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_cuda_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2]);
 
         double max_abs_err;
         double mean_rel_err;
@@ -444,15 +448,16 @@ int main() {
             snprintf(rel_err_str, sizeof(rel_err_str), "n/a");
         }
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
+    */
 
     printf("------------------Float 32 -- SharedMem+RegisterBlock 1D-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+     printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -461,9 +466,10 @@ int main() {
         generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_tiled_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_tiled_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2 -1]);
 
         double max_abs_err;
         double mean_rel_err;
@@ -478,15 +484,15 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
 
     printf("------------------Float 16 -- SharedMem+RegisterBlock 1D-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -495,9 +501,10 @@ int main() {
         generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_tiled_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_tiled_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2 -1]);
 
         double max_abs_err;
         double mean_rel_err;
@@ -512,15 +519,15 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+         printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
   
         
     printf("------------------BFloat 16 -- SharedMem+RegisterBlock 1D-----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -529,9 +536,10 @@ int main() {
         generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-        double gpu_ms = gemm_tiled_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
-        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
+        gpu_ms = gemm_tiled_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms[n_reps/2-1]);
 
         double max_abs_err;
         double mean_rel_err;
@@ -545,18 +553,18 @@ int main() {
             snprintf(rel_err_str, sizeof(rel_err_str), "n/a");
         }
 
-
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
+
+    /*
 
 
     printf("------------------Float 32 -- SharedMem+RegisterBlock 2D -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+   printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
-
     for (const auto& s : shapes) {
         std::vector<float> A, B;
         generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
@@ -581,14 +589,14 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
     printf("------------------Float 16 -- SharedMem+RegisterBlock 2D -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -615,14 +623,14 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
     printf("------------------BFLOAT 16 -- SharedMem+RegisterBlock 2D -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -631,9 +639,9 @@ int main() {
         generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-
-        double gpu_ms = gemm_tiled_timed_2D<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_tiled_timed_2D<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -649,15 +657,15 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
 
     printf("------------------FLOAT 32 -- Warptile kernel -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B",  "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -666,9 +674,9 @@ int main() {
         generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-
-        double gpu_ms = gemm_warptiled_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_warptiled_timed<float, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -684,14 +692,14 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
     printf("------------------FLOAT 16 -- Warptile kernel -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B",  "GPU(ms)", "GPU GFLOP/s", "err.rel");
+   printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -700,9 +708,9 @@ int main() {
         generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-
-        double gpu_ms = gemm_warptiled_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_warptiled_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -718,14 +726,14 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
     printf("------------------BFloat 16 -- Warptile kernel -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B",  "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -734,9 +742,9 @@ int main() {
         generate_matrix<__nv_bfloat16>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
-
-        double gpu_ms = gemm_warptiled_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_warptiled_timed<__nv_bfloat16, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -752,15 +760,15 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
 
     printf("------------------FLOAT 16 / F32 Accumulation -- Tensor Core Basic -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+   printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -769,9 +777,10 @@ int main() {
         generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
 
-        double gpu_ms = gemm_tensor_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_tensor_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -787,17 +796,16 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
 
-*/
 
     printf("------------------Float 16 / F32 Accumulation -- Tensor Core Advanced -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+    printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
 
     for (const auto& s : shapes) {
@@ -806,9 +814,10 @@ int main() {
         generate_matrix<__half>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
 
-        double gpu_ms = gemm_tensor_staged_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_tensor_staged_timed<__half, float>(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -824,25 +833,25 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
 
       printf("------------------TFloat 32 / F32 Accumulation -- Tensor Core Advanced -----------------\n");
-    printf("%-38s %6s %6s %6s %6s %12s %14s %12s\n",
-           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU GFLOP/s", "err.rel");
+   printf("%-38s %6s %6s %6s %6s %12s %12s %15s %14s %12s\n",
+           "shape", "M", "N", "K", "B", "GPU(ms)", "GPU(h2d-d2h)", "GPU(end-to-end)", "GPU GFLOP/s", "err.rel");
     printf("--------------------------------------------------------------------------------------------------------\n");
-
     for (const auto& s : shapes) {
         std::vector<float> A, B;
         generate_matrix<float>(A, s.M, s.K, s.Bsize, 1234, 1.0f);
         generate_matrix<float>(B, s.K, s.N, s.Bsize, 5678, 1.0f);
 
         std::vector<float> C_gpu(static_cast<size_t>(s.M) * s.N * s.Bsize);
+        double *gpu_ms;
 
 
-        double gpu_ms = gemm_tensor_tf32(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
+        gpu_ms = gemm_tensor_tf32(A.data(), B.data(), C_gpu.data(), s.M, s.N, s.K, s.Bsize, n_reps, Fusion, Epl);
         double gpu_gflops = gflops(s.M, s.N, s.K, s.Bsize, gpu_ms);
 
         double max_abs_err;
@@ -858,10 +867,11 @@ int main() {
         }
 
 
-        printf("%-38s %6d %6d %6d %6d %12.3f %14.4f %12s\n",
+        printf("%-38s %6d %6d %6d %6d %12.3f %12.3f %12.3f %14.4f %12s\n",
                s.label.c_str(), s.M, s.N, s.K, s.Bsize,
-               gpu_ms, gpu_gflops, rel_err_str);
+               gpu_ms[n_reps/2 -1], gpu_ms[(n_reps*2) - n_reps/2 - 1], gpu_ms[(n_reps*3) - n_reps/2 - 1], gpu_gflops, rel_err_str);
     }
+    */
 
     for(auto &s : shapes){
         delete[] s.reference;
